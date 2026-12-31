@@ -3,14 +3,11 @@ name: "Build latest and pre-release"
 on:
   workflow_dispatch:
   schedule:
-    - cron: 0 16 * * *
+    - cron: "0 16 * * *"
 
 jobs:
   Build-latest-version:
     runs-on: ubuntu-latest
-#    strategy:
-#      matrix:
-#        platform: ["linux/amd64", "linux/arm64"]
     name: "Build latest version"
     env:
       TAG: latest
@@ -20,42 +17,75 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Check and Rebuild
         run: |
-          [ -s README.md ] && NOW=$(awk '/${{ env.TAG }}/{print $NF}' README.md)
-          LATEST=$(sudo wget -qO- "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | awk -F '["v]' '/tag_name/{print $5}')
-          echo "Now: $NOW"
-          echo "Latest: $LATEST"
-          echo "VERSION=$LATEST" >> $GITHUB_ENV
-          if [ "$NOW" != "$LATEST" ]; then
-            echo "IS_RENEW=1" >> $GITHUB_ENV
+          set -euo pipefail
+
+          # 始终先写入默认值，避免后续 if 出现 Context access might be invalid
+          echo "IS_RENEW=0" >> "$GITHUB_ENV"
+
+          [ -s README.md ] && NOW=$(awk '/latest:/{print $NF}' README.md) || NOW=""
+
+          fetch_latest_stable() {
+            local ATOM API VER
+            ATOM=$(curl -fsSL --retry 2 --max-time 10 \
+              "https://github.com/SagerNet/sing-box/releases.atom" || true)
+            VER=$(printf '%s\n' "$ATOM" \
+              | sed -nE '/alternate/ s#.*/tag/v([^"]+)".*#\1#gp' \
+              | grep -v -- '-' \
+              | sort -V \
+              | tail -n 1 || true)
+
+            if [ -z "$VER" ]; then
+              API=$(curl -fsSL --retry 2 --max-time 10 \
+                "https://api.github.com/repos/SagerNet/sing-box/releases/latest" || true)
+              VER=$(printf '%s\n' "$API" \
+                | awk -F '["v]' '/"tag_name"/{print $5; exit}' || true)
+            fi
+            printf '%s' "$VER"
+          }
+
+          LATEST=$(fetch_latest_stable)
+          echo "Now: ${NOW:-<empty>}"
+          echo "Latest: ${LATEST:-<empty>}"
+
+          if [ -z "$LATEST" ]; then
+            echo "ERROR: failed to fetch sing-box latest version" >&2
+            exit 1
+          fi
+
+          echo "VERSION=$LATEST" >> "$GITHUB_ENV"
+
+          # 版本有变化，或手动触发时强制重建
+          if [ "$NOW" != "$LATEST" ] || [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            echo "IS_RENEW=1" >> "$GITHUB_ENV"
           fi
 
       - name: Set up QEMU
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/setup-qemu-action@v3.6.0
+        if: env.IS_RENEW == '1'
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/setup-buildx-action@v3.10.0
+        if: env.IS_RENEW == '1'
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to DockerHub
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/login-action@v3.4.0
+        if: env.IS_RENEW == '1'
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ env.DOCKER_PASSWORD }}
 
       - name: Push images to Docker hub
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/build-push-action@v6.16.0
+        if: env.IS_RENEW == '1'
+        uses: docker/build-push-action@v7
         with:
           push: true
-          platforms: linux/amd64, linux/arm64
+          platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ env.VERSION }}
             SUFFIX=
@@ -63,9 +93,6 @@ jobs:
 
   Build-pre-release:
     runs-on: ubuntu-latest
-#    strategy:
-#      matrix:
-#        platform: ["linux/amd64", "linux/arm64"]
     name: "Build pre-release"
     env:
       TAG: pre
@@ -75,42 +102,73 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Check and Rebuild
         run: |
-          [ -e README.md ] && NOW=$(awk '/${{ env.TAG }}/{print $NF}' README.md)
-          LATEST=$(sudo wget -qO- "https://api.github.com/repos/SagerNet/sing-box/releases" | awk -F '["v]' '/tag_name.*-.*/{print $5;exit}')
-          echo "Now: $NOW"
-          echo "Latest: $LATEST"
-          echo "VERSION=$LATEST" >> $GITHUB_ENV
-          if [ "$NOW" != "$LATEST" ]; then
-            echo "IS_RENEW=1" >> $GITHUB_ENV
+          set -euo pipefail
+
+          echo "IS_RENEW=0" >> "$GITHUB_ENV"
+
+          [ -s README.md ] && NOW=$(awk '/pre:/{print $NF}' README.md) || NOW=""
+
+          fetch_latest_pre() {
+            local ATOM API VER
+            ATOM=$(curl -fsSL --retry 2 --max-time 10 \
+              "https://github.com/SagerNet/sing-box/releases.atom" || true)
+            VER=$(printf '%s\n' "$ATOM" \
+              | sed -nE '/alternate/ s#.*/tag/v([^"]+)".*#\1#gp' \
+              | grep -- '-' \
+              | sort -V \
+              | tail -n 1 || true)
+
+            if [ -z "$VER" ]; then
+              API=$(curl -fsSL --retry 2 --max-time 10 \
+                "https://api.github.com/repos/SagerNet/sing-box/releases" || true)
+              VER=$(printf '%s\n' "$API" \
+                | awk -F '["v]' '/"tag_name"/ && /-/ {print $5; exit}' || true)
+            fi
+            printf '%s' "$VER"
+          }
+
+          LATEST=$(fetch_latest_pre)
+          echo "Now: ${NOW:-<empty>}"
+          echo "Latest: ${LATEST:-<empty>}"
+
+          if [ -z "$LATEST" ]; then
+            echo "ERROR: failed to fetch sing-box pre-release version" >&2
+            exit 1
+          fi
+
+          echo "VERSION=$LATEST" >> "$GITHUB_ENV"
+
+          if [ "$NOW" != "$LATEST" ] || [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            echo "IS_RENEW=1" >> "$GITHUB_ENV"
           fi
 
       - name: Set up QEMU
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/setup-qemu-action@v3.6.0
+        if: env.IS_RENEW == '1'
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/setup-buildx-action@v3.10.0
+        if: env.IS_RENEW == '1'
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to DockerHub
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/login-action@v3.4.0
+        if: env.IS_RENEW == '1'
+        uses: docker/login-action@v4
         with:
           username: ${{ env.DOCKER_USERNAME }}
           password: ${{ env.DOCKER_PASSWORD }}
 
       - name: Push images to Docker hub
-        if: ${{ env.IS_RENEW == 1 || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
-        uses: docker/build-push-action@v6.16.0
+        if: env.IS_RENEW == '1'
+        uses: docker/build-push-action@v7
         with:
           push: true
-          platforms: linux/amd64, linux/arm64
+          platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ env.VERSION }}
             SUFFIX=-musl
@@ -123,42 +181,74 @@ jobs:
 
     steps:
       - name: checkout
-        uses: actions/checkout@v4.2.2
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Check and Mark
         run: |
-          PRE_NOW=$(awk '/pre/{print $NF}' README.md)
-          RELEASE_NOW=$(awk '/latest/{print $NF}' README.md)
-          PRE_LATEST=$(wget -qO- "https://api.github.com/repos/SagerNet/sing-box/releases" | awk -F '["v]' '/tag_name.*-.*/{print $5;exit}')
-          RELEASE_LATEST=$(wget -qO- "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | awk -F '["v]' '/tag_name/{print $5}')
-          echo "PRE_NOW: $PRE_NOW"
-          echo "PRE_LATEST: $PRE_LATEST"
-          echo "RELEASE_NOW: $RELEASE_NOW"
-          echo "RELEASE_LATEST: $RELEASE_LATEST"
-          if [ "$PRE_NOW" != "$PRE_LATEST" ]; then
+          set -euo pipefail
+
+          PRE_NOW=$(awk '/pre:/{print $NF}' README.md 2>/dev/null || true)
+          RELEASE_NOW=$(awk '/latest:/{print $NF}' README.md 2>/dev/null || true)
+
+          ATOM=$(curl -fsSL --retry 2 --max-time 10 \
+            "https://github.com/SagerNet/sing-box/releases.atom" || true)
+
+          PRE_LATEST=$(printf '%s\n' "$ATOM" \
+            | sed -nE '/alternate/ s#.*/tag/v([^"]+)".*#\1#gp' \
+            | grep -- '-' \
+            | sort -V \
+            | tail -n 1 || true)
+
+          RELEASE_LATEST=$(printf '%s\n' "$ATOM" \
+            | sed -nE '/alternate/ s#.*/tag/v([^"]+)".*#\1#gp' \
+            | grep -v -- '-' \
+            | sort -V \
+            | tail -n 1 || true)
+
+          # atom 失败时回退 API
+          if [ -z "$PRE_LATEST" ]; then
+            PRE_LATEST=$(curl -fsSL --retry 2 --max-time 10 \
+              "https://api.github.com/repos/SagerNet/sing-box/releases" \
+              | awk -F '["v]' '/"tag_name"/ && /-/ {print $5; exit}' || true)
+          fi
+          if [ -z "$RELEASE_LATEST" ]; then
+            RELEASE_LATEST=$(curl -fsSL --retry 2 --max-time 10 \
+              "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
+              | awk -F '["v]' '/"tag_name"/{print $5; exit}' || true)
+          fi
+
+          echo "PRE_NOW: ${PRE_NOW:-<empty>}"
+          echo "PRE_LATEST: ${PRE_LATEST:-<empty>}"
+          echo "RELEASE_NOW: ${RELEASE_NOW:-<empty>}"
+          echo "RELEASE_LATEST: ${RELEASE_LATEST:-<empty>}"
+
+          IS_PRE_RENEW=0
+          IS_RELEASE_RENEW=0
+
+          if [ -n "$PRE_LATEST" ] && [ "$PRE_NOW" != "$PRE_LATEST" ]; then
             sed -i "s/\(pre:\).*/\1 $PRE_LATEST/" README.md
             IS_PRE_RENEW=1
           fi
-          if [ "$RELEASE_NOW" != "$RELEASE_LATEST" ]; then
+          if [ -n "$RELEASE_LATEST" ] && [ "$RELEASE_NOW" != "$RELEASE_LATEST" ]; then
             sed -i "s/\(latest:\).*/\1 $RELEASE_LATEST/" README.md
             IS_RELEASE_RENEW=1
           fi
-          if [[ "$IS_PRE_RENEW" = 1 && "$IS_RELEASE_RENEW" = 1 ]]; then 
-            COMMIT="v$PRE_LATEST and v$RELEASE_LATEST"
-            echo "VERSION=$COMMIT" >> $GITHUB_ENV
-            echo "DATE=$(date "+%Y/%m/%d")" >> $GITHUB_ENV
-          elif [ "$IS_PRE_RENEW" = 1 ]; then
-            echo "VERSION=v$PRE_LATEST" >> $GITHUB_ENV
-            echo "DATE=$(date "+%Y/%m/%d")" >> $GITHUB_ENV
-          elif [ "$IS_RELEASE_RENEW" = 1 ]; then
-            echo "VERSION=v$RELEASE_LATEST" >> $GITHUB_ENV
-            echo "DATE=$(date "+%Y/%m/%d")" >> $GITHUB_ENV
+
+          if [ "$IS_PRE_RENEW" -eq 1 ] && [ "$IS_RELEASE_RENEW" -eq 1 ]; then
+            echo "VERSION=v$PRE_LATEST and v$RELEASE_LATEST" >> "$GITHUB_ENV"
+            echo "DATE=$(date '+%Y/%m/%d')" >> "$GITHUB_ENV"
+          elif [ "$IS_PRE_RENEW" -eq 1 ]; then
+            echo "VERSION=v$PRE_LATEST" >> "$GITHUB_ENV"
+            echo "DATE=$(date '+%Y/%m/%d')" >> "$GITHUB_ENV"
+          elif [ "$IS_RELEASE_RENEW" -eq 1 ]; then
+            echo "VERSION=v$RELEASE_LATEST" >> "$GITHUB_ENV"
+            echo "DATE=$(date '+%Y/%m/%d')" >> "$GITHUB_ENV"
           fi
 
       - name: Upload to repository
-        uses: stefanzweifel/git-auto-commit-action@v4.16.0
-        if: ${{ env.VERSION != '' }}
+        uses: stefanzweifel/git-auto-commit-action@v7
+        if: env.VERSION != ''
         with:
           commit_message: Build to ${{ env.VERSION }} by Github Actions, ${{ env.DATE }}
