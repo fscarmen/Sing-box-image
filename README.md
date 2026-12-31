@@ -1,3 +1,3 @@
-latest: 1.12.13
+latest: 1.14.12
 
-pre: 1.13.0-alpha.33
+pre: 1.15.0-beta.7
